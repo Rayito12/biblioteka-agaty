@@ -24,6 +24,7 @@ import {
   extractPasscodeFromUrl,
   fetchRemoteState,
   getCurrentYear,
+  getSyncWebSocketUrl,
   loadLocalState,
   loadPasscode,
   mergeLibraryStates,
@@ -54,6 +55,7 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
     passcode ? 'syncing' : 'local',
   );
+  const [isLiveConnected, setIsLiveConnected] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('shelves');
@@ -71,6 +73,9 @@ export default function App() {
   stateRef.current = state;
   const celebrationTimerRef = useRef<number | null>(null);
   const pushTimerRef = useRef<number | null>(null);
+  const syncInFlightRef = useRef(false);
+  const rerunSyncRef = useRef<boolean | null>(null);
+  const hasDirtyLocalRef = useRef(false);
 
   const triggerCelebration = useCallback((msg: string) => {
     setCelebrationMsg(msg);
@@ -87,37 +92,67 @@ export default function App() {
     saveLocalState(state);
   }, [state]);
 
-  // Core sync routine (pull -> merge -> push if needed)
+  // Core serialized sync routine (pull -> merge -> push if needed)
   const syncWithCloud = useCallback(
-    async (pushLocal = false) => {
+    async (pushLocal = false, silent = false) => {
       const code = passcode.trim();
       if (!code || code.length < 3) {
         setSyncStatus('local');
         return;
       }
 
-      setSyncStatus('syncing');
+      if (syncInFlightRef.current) {
+        rerunSyncRef.current = Boolean(rerunSyncRef.current) || pushLocal;
+        return;
+      }
+
+      syncInFlightRef.current = true;
+      if (!silent) {
+        setSyncStatus('syncing');
+      }
+
       try {
         const vaultId = await deriveVaultId(code);
-        const remote = await fetchRemoteState(vaultId);
-        const merged = mergeLibraryStates(stateRef.current, remote);
+        let finalState: LibraryState;
 
-        const localChanged = JSON.stringify(merged) !== JSON.stringify(stateRef.current);
-        if (localChanged) {
-          setState(merged);
+        if (pushLocal) {
+          hasDirtyLocalRef.current = false;
+          const serverMerged = await pushRemoteState(vaultId, stateRef.current);
+          if (serverMerged) {
+            finalState = mergeLibraryStates(stateRef.current, serverMerged);
+          } else {
+            const remote = await fetchRemoteState(vaultId);
+            finalState = mergeLibraryStates(stateRef.current, remote);
+            if (JSON.stringify(finalState) !== JSON.stringify(remote)) {
+              await pushRemoteState(vaultId, finalState);
+            }
+          }
+        } else {
+          const remote = await fetchRemoteState(vaultId);
+          finalState = mergeLibraryStates(stateRef.current, remote);
+          if (JSON.stringify(finalState) !== JSON.stringify(remote)) {
+            const serverMerged = await pushRemoteState(vaultId, finalState);
+            if (serverMerged) {
+              finalState = mergeLibraryStates(finalState, serverMerged);
+            }
+          }
         }
 
-        const remoteNeedsUpdate =
-          pushLocal || JSON.stringify(merged) !== JSON.stringify(remote);
-
-        if (remoteNeedsUpdate) {
-          await pushRemoteState(vaultId, merged);
+        if (JSON.stringify(finalState) !== JSON.stringify(stateRef.current)) {
+          setState(finalState);
         }
 
         setSyncStatus('synced');
         setLastSyncedAt(Date.now());
       } catch {
         setSyncStatus('error');
+      } finally {
+        syncInFlightRef.current = false;
+        if (rerunSyncRef.current !== null) {
+          const nextPush = rerunSyncRef.current;
+          rerunSyncRef.current = null;
+          void syncWithCloud(nextPush, true);
+        }
       }
     },
     [passcode],
@@ -126,42 +161,191 @@ export default function App() {
   // Sync on mount and passcode change
   useEffect(() => {
     if (passcode.trim().length >= 3) {
-      void syncWithCloud(false);
+      void syncWithCloud(false, false);
     } else {
       setSyncStatus('local');
+      setIsLiveConnected(false);
     }
   }, [passcode, syncWithCloud]);
 
-  // Periodic background sync + visibility / online wakeup
+  // Real-time WebSocket subscription (receives changes instantly without manual refresh)
   useEffect(() => {
-    if (passcode.trim().length < 3) return;
+    const code = passcode.trim();
+    if (code.length < 3) {
+      setIsLiveConnected(false);
+      return;
+    }
 
-    const handleVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void syncWithCloud(false);
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
+    let backoffMs = 1500;
+
+    const cleanupSocket = () => {
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+        ws = null;
       }
     };
-    const handleOnline = () => void syncWithCloud(false);
 
-    document.addEventListener('visibilitychange', handleVisible);
-    window.addEventListener('online', handleOnline);
-    const interval = window.setInterval(() => void syncWithCloud(false), 30000);
+    const connect = async () => {
+      if (disposed) return;
+      const vaultId = await deriveVaultId(code);
+      const wsUrl = getSyncWebSocketUrl(vaultId);
+      if (!wsUrl || disposed) return;
+
+      cleanupSocket();
+
+      try {
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+
+        socket.onopen = () => {
+          if (disposed) return;
+          backoffMs = 1500;
+          setIsLiveConnected(true);
+          setSyncStatus('synced');
+          pingTimer = window.setInterval(() => {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send('ping');
+            }
+          }, 25000);
+        };
+
+        socket.onmessage = (event) => {
+          if (disposed || typeof event.data !== 'string' || event.data === 'pong') return;
+          try {
+            const msg = JSON.parse(event.data) as { type?: string; state?: LibraryState };
+            if (msg.type === 'state' && msg.state && Array.isArray(msg.state.books)) {
+              const merged = mergeLibraryStates(stateRef.current, msg.state);
+              if (JSON.stringify(merged) !== JSON.stringify(stateRef.current)) {
+                setState(merged);
+              }
+              setSyncStatus('synced');
+              setLastSyncedAt(Date.now());
+            }
+          } catch {
+            // Ignore malformed message
+          }
+        };
+
+        socket.onclose = () => {
+          if (disposed) return;
+          setIsLiveConnected(false);
+          if (pingTimer !== null) {
+            window.clearInterval(pingTimer);
+            pingTimer = null;
+          }
+          if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+          reconnectTimer = window.setTimeout(() => {
+            backoffMs = Math.min(8000, backoffMs * 1.5);
+            void connect();
+          }, backoffMs);
+        };
+
+        socket.onerror = () => {
+          socket.close();
+        };
+      } catch {
+        setIsLiveConnected(false);
+      }
+    };
+
+    void connect();
+
+    const handleWake = () => {
+      if (document.visibilityState === 'visible') {
+        void syncWithCloud(false, true);
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          void connect();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleWake);
+    window.addEventListener('focus', handleWake);
+    window.addEventListener('pageshow', handleWake);
+    window.addEventListener('online', handleWake);
 
     return () => {
-      document.removeEventListener('visibilitychange', handleVisible);
-      window.removeEventListener('online', handleOnline);
-      window.clearInterval(interval);
+      disposed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      document.removeEventListener('visibilitychange', handleWake);
+      window.removeEventListener('focus', handleWake);
+      window.removeEventListener('pageshow', handleWake);
+      window.removeEventListener('online', handleWake);
+      cleanupSocket();
+      setIsLiveConnected(false);
     };
   }, [passcode, syncWithCloud]);
 
-  // Debounced push on local edits
-  const scheduleCloudPush = useCallback(() => {
-    if (passcode.trim().length < 3) return;
-    if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current);
-    pushTimerRef.current = window.setTimeout(() => {
-      void syncWithCloud(true);
-    }, 800);
-  }, [passcode, syncWithCloud]);
+  // Fallback silent polling (fast 4s if WS offline, 25s safety check if WS connected) + flush on hide
+  useEffect(() => {
+    const code = passcode.trim();
+    if (code.length < 3) return;
+
+    const pollMs = isLiveConnected ? 25000 : 4000;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncWithCloud(false, true);
+      }
+    }, pollMs);
+
+    const flushBeforeHide = () => {
+      if (!hasDirtyLocalRef.current) return;
+      hasDirtyLocalRef.current = false;
+      if (pushTimerRef.current) {
+        window.clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = null;
+      }
+      void deriveVaultId(code).then((vaultId) =>
+        pushRemoteState(vaultId, stateRef.current, true).catch(() => {}),
+      );
+    };
+
+    const handleVisibilityHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flushBeforeHide();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityHide);
+    window.addEventListener('pagehide', flushBeforeHide);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityHide);
+      window.removeEventListener('pagehide', flushBeforeHide);
+    };
+  }, [passcode, isLiveConnected, syncWithCloud]);
+
+  // Instant or short-debounced push on every local input
+  const scheduleCloudPush = useCallback(
+    (immediate = false) => {
+      if (passcode.trim().length < 3) return;
+      hasDirtyLocalRef.current = true;
+      if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = window.setTimeout(
+        () => {
+          pushTimerRef.current = null;
+          void syncWithCloud(true, true);
+        },
+        immediate ? 50 : 250,
+      );
+    },
+    [passcode, syncWithCloud],
+  );
 
   const activeBooks = useMemo(
     () => state.books.filter((b) => !b.deletedAt),
@@ -263,7 +447,7 @@ export default function App() {
       };
     });
     setActiveShelf(newBook.shelf);
-    scheduleCloudPush();
+    scheduleCloudPush(true);
   };
 
   const handleUpdateBook = (updated: Book, justFinished: boolean) => {
@@ -277,7 +461,7 @@ export default function App() {
         updatedAt: now,
       };
     });
-    scheduleCloudPush();
+    scheduleCloudPush(justFinished);
   };
 
   const handleDeleteBook = (bookId: string) => {
@@ -289,7 +473,7 @@ export default function App() {
       ),
       updatedAt: now,
     }));
-    scheduleCloudPush();
+    scheduleCloudPush(true);
   };
 
   const handleUpdateTarget = (newTarget: number) => {
@@ -306,7 +490,7 @@ export default function App() {
       },
       updatedAt: now,
     }));
-    scheduleCloudPush();
+    scheduleCloudPush(true);
   };
 
   const handleSavePasscode = (code: string) => {
@@ -318,7 +502,7 @@ export default function App() {
     const now = Date.now();
     const merged = mergeLibraryStates(state, { ...imported, updatedAt: now });
     setState(merged);
-    scheduleCloudPush();
+    scheduleCloudPush(true);
   };
 
   const handleQuickStartReading = (book: Book) => {
@@ -399,19 +583,26 @@ export default function App() {
                 <RefreshCw className="h-3.5 w-3.5 animate-spin text-pink-500" />
               ) : syncStatus === 'error' ? (
                 <CloudOff className="h-3.5 w-3.5" />
+              ) : isLiveConnected ? (
+                <span className="relative flex h-2.5 w-2.5" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                </span>
               ) : (
                 <Cloud className="h-3.5 w-3.5 text-pink-500" />
               )}
               <span className="hidden sm:inline">
                 {syncStatus === 'synced'
-                  ? 'Zsynchronizowano'
+                  ? isLiveConnected
+                    ? 'Na żywo'
+                    : 'Zsynchronizowano'
                   : syncStatus === 'syncing'
                     ? 'Synchronizacja...'
                     : syncStatus === 'error'
                       ? 'Offline'
                       : 'Połącz urządzenia'}
               </span>
-              <span className="sm:hidden">Sync</span>
+              <span className="sm:hidden">{isLiveConnected ? 'Live' : 'Sync'}</span>
             </button>
 
             <button

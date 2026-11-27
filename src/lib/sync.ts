@@ -151,11 +151,19 @@ const SYNC_API_URL = import.meta.env.PROD
   ? 'https://biblioteka-agaty-sync.fl400.workers.dev/api/sync'
   : '/api/sync';
 
+export function getSyncWebSocketUrl(vaultId: string): string | null {
+  if (!import.meta.env.PROD) return null;
+  return `wss://biblioteka-agaty-sync.fl400.workers.dev/api/sync?vault=${encodeURIComponent(vaultId)}`;
+}
+
 export async function fetchRemoteState(vaultId: string): Promise<LibraryState> {
-  const res = await fetch(`${SYNC_API_URL}?vault=${encodeURIComponent(vaultId)}`, {
-    method: 'GET',
-    cache: 'no-store',
-  });
+  const res = await fetch(
+    `${SYNC_API_URL}?vault=${encodeURIComponent(vaultId)}&_t=${Date.now()}`,
+    {
+      method: 'GET',
+      cache: 'no-store',
+    },
+  );
   if (!res.ok) {
     throw new Error(`Sync GET failed (${res.status})`);
   }
@@ -166,13 +174,27 @@ export async function fetchRemoteState(vaultId: string): Promise<LibraryState> {
   return data;
 }
 
-export async function pushRemoteState(vaultId: string, state: LibraryState): Promise<void> {
+export async function pushRemoteState(
+  vaultId: string,
+  state: LibraryState,
+  keepalive = false,
+): Promise<LibraryState | null> {
   const res = await fetch(`${SYNC_API_URL}?vault=${encodeURIComponent(vaultId)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(state),
+    keepalive,
   });
   if (!res.ok) {
     throw new Error(`Sync PUT failed (${res.status})`);
   }
+  try {
+    const data = (await res.json()) as { ok?: boolean; state?: LibraryState };
+    if (data?.state && Array.isArray(data.state.books) && typeof data.state.goals === 'object') {
+      return data.state;
+    }
+  } catch {
+    // Local dev Vite plugin returns { ok, updatedAt } without state
+  }
+  return null;
 }
