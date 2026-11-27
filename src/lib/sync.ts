@@ -15,7 +15,7 @@ export function createInitialLibraryState(): LibraryState {
       [year]: {
         year,
         target: 12,
-        updatedAt: Date.now(),
+        updatedAt: 0,
       },
     },
     updatedAt: 0,
@@ -90,7 +90,8 @@ export function extractPasscodeFromUrl(): string | null {
  * Falls back cleanly when running over non-HTTPS local LAN (where crypto.subtle may be absent).
  */
 export async function deriveVaultId(passcode: string): Promise<string> {
-  const normalized = `biblioteka-agaty::${passcode.trim().toLowerCase()}`;
+  const cleaned = passcode.trim().toLowerCase().normalize('NFC').replace(/\s+/g, ' ');
+  const normalized = `biblioteka-agaty::${cleaned}`;
   if (typeof crypto !== 'undefined' && crypto.subtle) {
     const bytes = new TextEncoder().encode(normalized);
     const digest = await crypto.subtle.digest('SHA-256', bytes);

@@ -102,16 +102,13 @@ export default function App() {
         const remote = await fetchRemoteState(vaultId);
         const merged = mergeLibraryStates(stateRef.current, remote);
 
-        const localChanged = merged.updatedAt !== stateRef.current.updatedAt ||
-          merged.books.length !== stateRef.current.books.length;
+        const localChanged = JSON.stringify(merged) !== JSON.stringify(stateRef.current);
         if (localChanged) {
           setState(merged);
         }
 
         const remoteNeedsUpdate =
-          pushLocal ||
-          merged.updatedAt > remote.updatedAt ||
-          merged.books.length !== remote.books.length;
+          pushLocal || JSON.stringify(merged) !== JSON.stringify(remote);
 
         if (remoteNeedsUpdate) {
           await pushRemoteState(vaultId, merged);

@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Cloud, Copy, Download, RefreshCw, Upload, X } from 'lucide-react';
+import { deriveVaultId } from '../lib/sync';
 import type { LibraryState, SyncStatus } from '../types';
 
 interface SyncModalProps {
@@ -26,10 +27,36 @@ export function SyncModal({
   onImportState,
 }: SyncModalProps) {
   const [draftCode, setDraftCode] = useState(passcode);
+  const [vaultBadge, setVaultBadge] = useState('');
   const [copied, setCopied] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (open) {
+      setDraftCode(passcode);
+    }
+  }, [open, passcode]);
+
+  useEffect(() => {
+    const code = passcode.trim();
+    if (code.length < 3) {
+      setVaultBadge('');
+      return;
+    }
+    let cancelled = false;
+    void deriveVaultId(code).then((id) => {
+      if (!cancelled) {
+        setVaultBadge(`#${id.slice(0, 4).toUpperCase()}`);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [passcode]);
+
   if (!open) return null;
+
+  const activeBookCount = state.books.filter((b) => !b.deletedAt).length;
 
   const magicLink = draftCode.trim()
     ? `${window.location.origin}${window.location.pathname}?kod=${encodeURIComponent(draftCode.trim())}`
@@ -119,6 +146,10 @@ export function SyncModal({
                 type="text"
                 value={draftCode}
                 onChange={(e) => setDraftCode(e.target.value)}
+                autoCapitalize="none"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
                 placeholder="Wpisz min. 3 znaki, np. agata-potter"
                 className="flex-1 rounded-2xl border border-pink-200 bg-white px-3.5 py-2 text-sm font-medium focus:border-pink-400 focus:outline-none"
               />
@@ -134,19 +165,29 @@ export function SyncModal({
 
         {passcode && (
           <div className="mt-4 space-y-3 rounded-2xl border border-pink-200 bg-white p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#6D3B50]">
-                Status:{' '}
-                <strong className="text-pink-600">
-                  {status === 'syncing'
-                    ? 'Synchronizuję...'
-                    : status === 'synced'
-                      ? 'Zsynchronizowano'
-                      : status === 'error'
-                        ? 'Błąd połączenia'
-                        : 'Tylko lokalnie'}
-                </strong>
-              </span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-semibold text-[#6D3B50]">
+                  Status:{' '}
+                  <strong className="text-pink-600">
+                    {status === 'syncing'
+                      ? 'Synchronizuję...'
+                      : status === 'synced'
+                        ? 'Zsynchronizowano'
+                        : status === 'error'
+                          ? 'Błąd połączenia'
+                          : 'Tylko lokalnie'}
+                  </strong>
+                </span>
+                {vaultBadge && (
+                  <span
+                    title="ID skarbca — powinno być takie samo na obu urządzeniach"
+                    className="rounded-full bg-pink-100 px-2 py-0.5 text-[10px] font-bold text-pink-700"
+                  >
+                    {vaultBadge} • {activeBookCount} ks.
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={onSyncNow}
