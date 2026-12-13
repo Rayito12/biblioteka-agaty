@@ -1,0 +1,9 @@
+node_modules
+dist
+.sync-data
+.netlify
+*.local
+.env
+.env.local
+.env.*
+!.env.local.example
