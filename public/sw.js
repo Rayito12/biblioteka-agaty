@@ -1,4 +1,4 @@
-const CACHE_NAME = 'biblioteka-agaty-v5';
+const CACHE_NAME = 'biblioteka-agaty-v6';
 const SHELL_ASSETS = [
   './',
   './index.html',

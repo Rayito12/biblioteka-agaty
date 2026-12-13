@@ -3,10 +3,12 @@ import {
   GoogleAuthProvider,
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   onAuthStateChanged,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type Auth,
@@ -45,9 +47,24 @@ export function isFirebaseConfigured(): boolean {
   );
 }
 
+function isIosStandalonePwa(): boolean {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') return false;
+  const nav = navigator as Navigator & { standalone?: boolean };
+  const isIosDevice =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!isIosDevice) return false;
+  return (
+    nav.standalone === true ||
+    window.matchMedia?.('(display-mode: standalone)').matches === true
+  );
+}
+
 let appInstance: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
+let redirectChecked = false;
+let lastRedirectError: unknown = null;
 
 function ensureFirebase(): { app: FirebaseApp; auth: Auth; db: Firestore } | null {
   if (!isFirebaseConfigured()) {
@@ -59,6 +76,12 @@ function ensureFirebase(): { app: FirebaseApp; auth: Auth; db: Firestore } | nul
 
   appInstance = getApps().length > 0 ? getApp() : initializeApp(FIREBASE_CONFIG);
   authInstance = getAuth(appInstance);
+  if (!redirectChecked) {
+    redirectChecked = true;
+    getRedirectResult(authInstance).catch((err) => {
+      lastRedirectError = err;
+    });
+  }
   try {
     dbInstance = initializeFirestore(appInstance, {
       localCache: persistentLocalCache({
@@ -70,6 +93,13 @@ function ensureFirebase(): { app: FirebaseApp; auth: Auth; db: Firestore } | nul
   }
 
   return { app: appInstance, auth: authInstance, db: dbInstance };
+}
+
+export function consumePolishRedirectError(): string | null {
+  if (!lastRedirectError) return null;
+  const err = lastRedirectError;
+  lastRedirectError = null;
+  return formatPolishAuthError(err);
 }
 
 export function getFirebaseDb(): Firestore | null {
@@ -97,17 +127,34 @@ export function onFirebaseAuthChanged(
   return onAuthStateChanged(fb.auth, (user) => cb(toSessionUser(user)));
 }
 
-export async function signInWithGoogle(): Promise<FirebaseSessionUser> {
+export async function signInWithGoogle(): Promise<FirebaseSessionUser | null> {
   const fb = ensureFirebase();
   if (!fb) {
     throw new Error('Logowanie w chmurze nie jest skonfigurowane dla tego wdrożenia.');
   }
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  const cred = await signInWithPopup(fb.auth, provider);
-  const mapped = toSessionUser(cred.user);
-  if (!mapped) throw new Error('Nie udało się odczytać danych konta Google.');
-  return mapped;
+  try {
+    const cred = await signInWithPopup(fb.auth, provider);
+    const mapped = toSessionUser(cred.user);
+    if (!mapped) throw new Error('Nie udało się odczytać danych konta Google.');
+    return mapped;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/web-storage-unsupported' ||
+      (isIosStandalonePwa() && code === 'auth/internal-error')
+    ) {
+      await signInWithRedirect(fb.auth, provider);
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function signInWithEmail(

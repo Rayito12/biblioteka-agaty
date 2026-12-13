@@ -233,7 +233,11 @@ export default function App() {
         }
 
         if (JSON.stringify(finalState) !== JSON.stringify(stateRef.current)) {
+          stateRef.current = finalState;
           setState(finalState);
+          if (firebaseUserRef.current) {
+            void saveLibraryCloud(firebaseUserRef.current.uid, finalState).catch(() => undefined);
+          }
         }
 
         setSyncStatus('synced');

@@ -11,8 +11,9 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { deriveVaultId } from '../lib/sync';
+import { deriveVaultId, fetchRemoteState } from '../lib/sync';
 import {
+  consumePolishRedirectError,
   formatPolishAuthError,
   isFirebaseConfigured,
   sendPasswordReset,
@@ -63,6 +64,13 @@ export function SyncModal({
   const [authInfo, setAuthInfo] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const [importCode, setImportCode] = useState(passcode);
+  const [importingCode, setImportingCode] = useState(false);
+  const [legacyImportMsg, setLegacyImportMsg] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
   const [draftCode, setDraftCode] = useState(passcode);
   const [vaultBadge, setVaultBadge] = useState('');
   const [copied, setCopied] = useState(false);
@@ -71,8 +79,10 @@ export function SyncModal({
   useEffect(() => {
     if (open) {
       setDraftCode(passcode);
-      setAuthError(null);
+      setImportCode(passcode);
+      setAuthError(consumePolishRedirectError());
       setAuthInfo(null);
+      setLegacyImportMsg(null);
       setPassword('');
     }
   }, [open, passcode]);
@@ -108,12 +118,54 @@ export function SyncModal({
     setAuthInfo(null);
     setSubmitting(true);
     try {
-      await signInWithGoogle();
-      onClose();
+      const user = await signInWithGoogle();
+      if (user) {
+        onClose();
+      } else {
+        setAuthInfo('Przekierowywanie do logowania Google…');
+      }
     } catch (err) {
       setAuthError(formatPolishAuthError(err));
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleLegacyCodeImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = importCode.trim();
+    if (cleaned.length < 3) {
+      setLegacyImportMsg({
+        type: 'err',
+        text: 'Wpisz stary tajny kod (minimum 3 znaki).',
+      });
+      return;
+    }
+    setImportingCode(true);
+    setLegacyImportMsg(null);
+    try {
+      const vaultId = await deriveVaultId(cleaned);
+      const remote = await fetchRemoteState(vaultId);
+      const count = remote.books.filter((b) => !b.deletedAt).length;
+      if (count === 0) {
+        setLegacyImportMsg({
+          type: 'err',
+          text: 'Nie znaleziono książek dla tego kodu.',
+        });
+        return;
+      }
+      onImportState(remote);
+      setLegacyImportMsg({
+        type: 'ok',
+        text: `Zaimportowano i połączono z kontem (${count} książek) ✨`,
+      });
+    } catch {
+      setLegacyImportMsg({
+        type: 'err',
+        text: 'Nie udało się pobrać danych ze starego kodu. Sprawdź połączenie.',
+      });
+    } finally {
+      setImportingCode(false);
     }
   };
 
@@ -327,6 +379,50 @@ export function SyncModal({
                     {authError}
                   </div>
                 )}
+
+                <form
+                  onSubmit={handleLegacyCodeImport}
+                  className="space-y-2 rounded-xl border border-pink-100 bg-[#FFF7FA] p-3"
+                >
+                  <p className="text-xs font-bold text-[#3F1D2B]">
+                    Przenieś książki ze starego kodu
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-[#8A5A6E]">
+                    Masz książki zapisane pod starym kodem iPhone ↔ iPad? Wpisz go raz, aby połączyć
+                    z kontem Google/E-mail.
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={importCode}
+                      onChange={(e) => setImportCode(e.target.value)}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="np. agata-potter"
+                      className="flex-1 rounded-xl border border-pink-200 bg-white px-3 py-1.5 text-xs font-medium focus:border-pink-400 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={importingCode}
+                      className="shrink-0 rounded-xl bg-pink-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-pink-600 disabled:opacity-50"
+                    >
+                      {importingCode ? 'Pobieram…' : 'Zaimportuj do konta'}
+                    </button>
+                  </div>
+                  {legacyImportMsg && (
+                    <div
+                      className={`rounded-lg border px-2.5 py-1.5 text-xs ${
+                        legacyImportMsg.type === 'ok'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : 'border-rose-200 bg-rose-50 text-rose-700'
+                      }`}
+                    >
+                      {legacyImportMsg.text}
+                    </div>
+                  )}
+                </form>
 
                 <div className="flex items-center justify-between gap-2 pt-1">
                   <button
